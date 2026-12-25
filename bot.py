@@ -14,6 +14,199 @@ from zoneinfo import ZoneInfo
 import discord
 from discord.ext import commands, tasks
 import qrcode
+# Use the shared database package when present. A standalone copy is included
+# for deployments that upload only this bot.py file.
+try:
+    from database import db
+except ModuleNotFoundError as exc:
+    if exc.name not in ("database", "database.db"):
+        raise
+    import types as _types
+    db = _types.ModuleType("embedded_store_database")
+    db.__file__ = __file__
+    _database_source = r'''"""SQLite persistence shared by the Discord bot and FastAPI dashboard."""
+import os, sqlite3, json, threading
+from contextlib import contextmanager
+from pathlib import Path
+
+DATA_DIR = Path(os.getenv("DATA_DIR", str(Path(__file__).resolve().parent / "data")))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = Path(os.getenv("DATABASE_PATH", str(DATA_DIR / "shadow_store.db")))
+_LOCK = threading.RLock()
+
+SCHEMA = """
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS users (
+ discord_id TEXT PRIMARY KEY, username TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS customers (
+ discord_id TEXT PRIMARY KEY REFERENCES users(discord_id), total_purchases INTEGER DEFAULT 0,
+ total_spending REAL DEFAULT 0, feedback_count INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS products (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, description TEXT DEFAULT '',
+ price REAL DEFAULT 0, image TEXT DEFAULT '', category TEXT DEFAULT 'General',
+ available INTEGER DEFAULT 1, stock INTEGER DEFAULT 0, sold INTEGER DEFAULT 0,
+ updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS inventory (
+ product_id INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+ available_stock INTEGER DEFAULT 0, sold_stock INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS orders (
+ id TEXT PRIMARY KEY, customer_id TEXT, product_id INTEGER, product_name TEXT NOT NULL,
+ quantity INTEGER DEFAULT 1, amount REAL DEFAULT 0, currency TEXT DEFAULT 'INR',
+ payment_status TEXT DEFAULT 'Verified', status TEXT DEFAULT 'Completed',
+ assigned_staff TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, delivered_at TEXT,
+ source TEXT DEFAULT 'discord'
+);
+CREATE TABLE IF NOT EXISTS payments (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT, amount REAL, method TEXT DEFAULT 'UPI',
+ status TEXT DEFAULT 'Verified', reference TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS feedback (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT UNIQUE, customer_id TEXT,
+ rating INTEGER, comment TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS vouches (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT UNIQUE, customer_id TEXT,
+ product_name TEXT, rating INTEGER, feedback TEXT DEFAULT '', channel_id TEXT,
+ created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS staff (
+ discord_id TEXT PRIMARY KEY, username TEXT, active INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS staff_logs (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, staff_id TEXT, action TEXT, details TEXT,
+ created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS tickets (
+ channel_id TEXT PRIMARY KEY, owner_id TEXT, kind TEXT, claimed_by TEXT,
+ closed INTEGER DEFAULT 0, state_json TEXT DEFAULT '{}', created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS server_settings (
+ key TEXT PRIMARY KEY, value TEXT
+);
+CREATE TABLE IF NOT EXISTS stock_history (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER, product_name TEXT,
+ change_qty INTEGER, reason TEXT, actor_id TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS activity_logs (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT, action TEXT, details TEXT,
+ created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+@contextmanager
+def connect():
+    with _LOCK:
+        con = sqlite3.connect(DB_PATH, timeout=20)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys=ON")
+        try:
+            yield con
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+def init_db():
+    with connect() as con:
+        con.executescript(SCHEMA)
+
+def _user(con, discord_id, username=None):
+    if discord_id is None: return
+    uid = str(discord_id)
+    con.execute("INSERT INTO users(discord_id,username) VALUES(?,?) ON CONFLICT(discord_id) DO UPDATE SET username=COALESCE(excluded.username,users.username)", (uid, username))
+
+def sync_product(name, description="", price=0, image="", category="General", available=1, stock=None):
+    init_db()
+    with connect() as con:
+        con.execute("""INSERT INTO products(name,description,price,image,category,available,stock)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET description=excluded.description,
+        image=excluded.image, available=excluded.available, updated_at=CURRENT_TIMESTAMP""",
+        (name, description, float(price or 0), image or "", category, int(bool(available)), int(stock or 0)))
+        row=con.execute("SELECT id,stock FROM products WHERE name=?", (name,)).fetchone()
+        con.execute("INSERT OR IGNORE INTO inventory(product_id,available_stock,sold_stock) VALUES(?,?,0)", (row["id"], row["stock"]))
+
+def remove_product(name):
+    with connect() as con:
+        con.execute("DELETE FROM products WHERE name=? COLLATE NOCASE", (name,))
+
+def sync_sale(sale, order_id=None):
+    init_db()
+    uid=str(sale.get("customer",""))
+    staff_id=str(sale.get("staff",""))
+    product=str(sale.get("product","Unknown"))
+    quantity=_quantity(sale.get("quantity"))
+    with connect() as con:
+        _user(con, uid); _user(con, staff_id)
+        con.execute("INSERT OR IGNORE INTO customers(discord_id) VALUES(?)", (uid,))
+        cur=con.execute("SELECT id FROM products WHERE name=? COLLATE NOCASE", (product,)).fetchone()
+        product_id=cur["id"] if cur else None
+        oid=str(order_id or f"SS-{int(sale.get('id',0)):06d}")
+        existing = con.execute("SELECT 1 FROM orders WHERE id=?", (oid,)).fetchone()
+        if existing:
+            return oid
+        con.execute("""INSERT OR IGNORE INTO orders(id,customer_id,product_id,product_name,quantity,amount,currency,
+        payment_status,status,assigned_staff,delivered_at) VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+        (oid,uid,product_id,product,quantity,float(sale.get("amount",0)),str(sale.get("currency","INR")),
+         "Verified","Completed",staff_id))
+        con.execute("INSERT OR IGNORE INTO payments(order_id,amount,status) VALUES(?,?,?)",
+                    (oid,float(sale.get("amount",0)),"Verified"))
+        con.execute("""UPDATE customers SET total_purchases=(SELECT COUNT(*) FROM orders WHERE customer_id=? AND status='Completed'),
+        total_spending=(SELECT COALESCE(SUM(amount),0) FROM orders WHERE customer_id=? AND status='Completed') WHERE discord_id=?""",
+                    (uid,uid,uid))
+        con.execute("INSERT INTO staff_logs(staff_id,action,details) VALUES(?,?,?)",
+                    (staff_id,"order_completed",f"{oid} • {product} • {sale.get('paid','')}"))
+        con.execute("INSERT INTO activity_logs(actor,action,details) VALUES(?,?,?)",
+                    (staff_id,"sale_completed",f"{oid} • {product} • {sale.get('paid','')}"))
+        if product_id:
+            con.execute("UPDATE products SET sold=sold+?, stock=MAX(0,stock-?) WHERE id=?", (quantity,quantity,product_id))
+            con.execute("UPDATE inventory SET available_stock=MAX(0,available_stock-?), sold_stock=sold_stock+? WHERE product_id=?",
+                        (quantity,quantity,product_id))
+            con.execute("INSERT INTO stock_history(product_id,product_name,change_qty,reason,actor_id) VALUES(?,?,?,?,?)",
+                        (product_id,product,-quantity,"Order completed",staff_id))
+        con.execute("INSERT OR IGNORE INTO vouches(order_id,customer_id,product_name,rating,feedback) VALUES(?,?,?,?,?)",
+                    (oid,uid,product,int(sale["rating"]) if sale.get("rating") else None,"Verified purchase"))
+        if sale.get("rating"):
+            con.execute("INSERT OR IGNORE INTO feedback(order_id,customer_id,rating) VALUES(?,?,?)",
+                        (oid,uid,int(sale["rating"])))
+        return oid
+
+def record_rating(order_id, customer_id, rating):
+    init_db()
+    with connect() as con:
+        con.execute("INSERT INTO feedback(order_id,customer_id,rating) VALUES(?,?,?) ON CONFLICT(order_id) DO UPDATE SET rating=excluded.rating",
+                    (str(order_id),str(customer_id),int(rating)))
+        con.execute("UPDATE vouches SET rating=? WHERE order_id=?",(int(rating),str(order_id)))
+        con.execute("UPDATE customers SET feedback_count=(SELECT COUNT(*) FROM feedback WHERE customer_id=?) WHERE discord_id=?",
+                    (str(customer_id),str(customer_id)))
+
+def _quantity(value):
+    import re
+    m=re.search(r"\d+", str(value or "1"))
+    return max(1,int(m.group())) if m else 1
+
+def dashboard_summary():
+    init_db()
+    with connect() as con:
+        def scalar(sql): return con.execute(sql).fetchone()[0]
+        return {
+          "revenue": scalar("SELECT COALESCE(SUM(amount),0) FROM orders WHERE status='Completed'"),
+          "completed_orders": scalar("SELECT COUNT(*) FROM orders WHERE status='Completed'"),
+          "pending_orders": scalar("SELECT COUNT(*) FROM orders WHERE status NOT IN ('Completed','Cancelled','Refunded')"),
+          "products": scalar("SELECT COUNT(*) FROM products"),
+          "customers": scalar("SELECT COUNT(*) FROM customers"),
+          "low_stock": scalar("SELECT COUNT(*) FROM products WHERE stock<=3 AND available=1"),
+          "recent_orders": [dict(r) for r in con.execute("SELECT * FROM orders ORDER BY created_at DESC LIMIT 8")],
+          "top_products": [dict(r) for r in con.execute("SELECT product_name,COUNT(*) orders,SUM(amount) revenue FROM orders WHERE status='Completed' GROUP BY product_name ORDER BY orders DESC LIMIT 5")]
+        }
+'''
+    exec(compile(_database_source, "<embedded_store_database>", "exec"), db.__dict__)
+    del _database_source
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -64,6 +257,16 @@ def save_config():
 
 
 cfg = load_config()
+
+
+def refresh_runtime_config():
+    """Pick up dashboard edits while keeping the legacy JSON configuration format."""
+    try:
+        latest = load_config()
+        cfg.clear()
+        cfg.update(latest)
+    except Exception as config_error:
+        print(f"Config refresh warning: {config_error!r}")
 
 # Ticket state (owner, product, claimed by, closed, done-flow stage ...) lives in its own file
 TICKETS_FILE = os.path.join(DATA_DIR, "tickets.json")
@@ -132,11 +335,19 @@ intents.message_content = True   # needed for ! commands
 
 class StoreBot(commands.Bot):
     async def setup_hook(self):
+        db.init_db()
+        # Mirror existing JSON catalog into the shared dashboard database.
+        for _key, _product in cfg.get('products', {}).items():
+            try:
+                db.sync_product(_product.get('name', _key), '\n'.join(_product.get('lines', [])), 0, _product.get('image', ''))
+            except Exception as _e:
+                print(f'Database product sync warning: {_e!r}')
         # Persistent views: buttons keep working after a restart
         self.add_view(TicketPanelView())
         self.add_view(TicketControlView())
         self.add_view(DeleteTicketView())
         self.add_view(ConfirmDeliveryView())
+        self.add_view(PaymentFlowView())
         self.add_view(RatingView())
         self.add_view(VerifyView())
         self.add_view(GiveawayView())
@@ -513,20 +724,10 @@ class ConfirmDeliveryView(discord.ui.View):
         except Exception as e:
             print(f"customer role error: {e!r}")
 
-        vouch_id = cfg.get("vouch_channel")
-        vouch_ch = interaction.guild.get_channel(vouch_id) if vouch_id else None
-        text = f"I Got My {state['product']} For {state['paid']} By Staff <@{state['done_by']}>"
-        if vouch_ch:
-            state["stage"] = "awaiting_vouch"
-            save_tickets()
-            await interaction.channel.send(
-                f"🎉 Great! Please copy this and paste it here {vouch_ch.mention}:\n```{text}```"
-            )
-        else:  # no vouch channel configured -> skip straight to rating
-            state["stage"] = "awaiting_rating"
-            save_tickets()
-            await interaction.channel.send(f"🎉 Great! Please vouch for us:\n```{text}```")
-            await send_rating_request(interaction.channel, state)
+        state["stage"] = "awaiting_rating"
+        save_tickets()
+        await interaction.channel.send("🎉 Delivery confirmed! A verified purchase vouch has been posted automatically.")
+        await send_rating_request(interaction.channel, state)
 
     @discord.ui.button(label="No, I didn't get it", emoji="❌", style=discord.ButtonStyle.danger, custom_id="done:no")
     async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -567,6 +768,8 @@ class RatingView(discord.ui.View):
                 if sale["id"] == state.get("sale_id"):
                     sale["rating"] = stars
                     save_json(SALES_FILE, sales)
+                    if sale.get("order_id"):
+                        db.record_rating(sale["order_id"], state["owner"], stars)
                     break
             await update_store_panel()
         except Exception as e:
@@ -1070,6 +1273,8 @@ class ShowcaseModal(discord.ui.Modal, title="✨ Showcase"):
             return await interaction.response.send_message(f"❌ I can't send messages in {channel.mention}.", ephemeral=True)
         cfg["showcase_channel"] = channel.id
         save_config()
+        try: db.sync_product(name, '\\n'.join(parse_lines(self.lines.value, 4)), 0, image)
+        except Exception as db_error: print(f'Database product sync error: {db_error!r}')
         remember_product(name)
         await interaction.response.send_message(f"✅ Showcase posted in {channel.mention}", ephemeral=True)
 
@@ -1155,6 +1360,7 @@ def emoji_ok(token: str):
 
 
 def catalog_options() -> list:
+    refresh_runtime_config()
     opts = []
     for key, p in cfg["products"].items():
         first = (p.get("lines") or [""])[0]
@@ -1214,6 +1420,7 @@ class CatalogView(discord.ui.View):
     @discord.ui.select(placeholder="🛍️ Select a product...", custom_id="catalog:select",
                        options=[discord.SelectOption(label="No products yet", value="none")])
     async def pick(self, interaction: discord.Interaction, select: discord.ui.Select):
+        refresh_runtime_config()
         product = cfg["products"].get(select.values[0])
         if not product:
             await interaction.response.send_message("❌ That product is no longer available.", ephemeral=True)
@@ -1258,6 +1465,8 @@ class CatalogAddModal(discord.ui.Modal, title="🛍️ Add Product"):
         cfg["products"][key] = {"name": name, "emoji": self.emoji,
                                 "lines": parse_lines(self.lines.value, 4), "image": image}
         save_config()
+        try: db.sync_product(name, '\\n'.join(parse_lines(self.lines.value, 4)), 0, image)
+        except Exception as db_error: print(f'Database product sync error: {db_error!r}')
         remember_product(name)
         await interaction.response.send_message(f"✅ {self.emoji} **{name}** added to the catalog.", ephemeral=True)
         await refresh_catalog_panels()
@@ -1302,6 +1511,10 @@ async def catalogremove(ctx, *, name: str):
     if cfg["products"].pop(name.strip().lower(), None) is None:
         return await ctx.send("❌ I can't find that product in the catalog.")
     save_config()
+    try:
+        db.remove_product(name.strip())
+    except Exception as db_error:
+        print(f"Database product sync error: {db_error!r}")
     await ctx.send(f"🗑️ **{name.strip()}** removed from the catalog.")
     await refresh_catalog_panels()
 
@@ -1729,8 +1942,23 @@ async def complete_sale(guild: discord.Guild, state: dict):
     }
     sales.append(sale)
     save_json(SALES_FILE, sales)
+    try:
+        sale["order_id"] = db.sync_sale(sale, order_id=f"SS-{sale['id']:06d}")
+        save_json(SALES_FILE, sales)
+    except Exception as db_error:
+        print(f"Dashboard database sync error: {db_error!r}")
     state["sale_id"] = sale["id"]
     save_tickets()
+
+    vouch_ch = guild.get_channel(cfg["vouch_channel"]) if cfg.get("vouch_channel") else None
+    if vouch_ch:
+        vouch_embed = discord.Embed(
+            title="💜 Verified Purchase",
+            description=f"**Customer:** <@{sale['customer']}>\\n**Product:** {sale['product']}\\n**Order:** `SS-{sale['id']:06d}`\\n**Status:** Successfully delivered",
+            color=PURPLE,
+        )
+        vouch_embed.set_footer(text=f"{STORE_NAME} • Verified customer order")
+        await vouch_ch.send(embed=vouch_embed)
 
     # public "deal complete" embed - product name only, no price
     deal_ch = guild.get_channel(cfg["deal_channel"]) if cfg.get("deal_channel") else None
@@ -1775,11 +2003,98 @@ def make_qr(upi: str, amount: float):
     return embed, discord.File(buf, filename="upi_qr.png")
 
 
+payment_flow_lock = asyncio.Lock()
+
+
+def payment_ticket(channel):
+    if not isinstance(channel, discord.TextChannel):
+        return None
+    state = get_state(channel)
+    if not state or state.get("closed"):
+        return None
+    # Older purchase tickets may have been saved under a different kind.
+    legacy_buy = (
+        channel.name.lower().startswith("buy-")
+        and channel.topic == f"ticket:{state.get('owner')}"
+    )
+    if state.get("kind") != "buy" and not legacy_buy:
+        return None
+    return state
+
+
+class PaymentFlowView(discord.ui.View):
+    def __init__(self, status=None):
+        super().__init__(timeout=None)
+        if status in ("received", "processing"):
+            self.received.disabled = True
+        if status != "received":
+            self.processing.disabled = True
+
+    async def check_staff_ticket(self, interaction):
+        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user):
+            await interaction.response.send_message("Only staff can update payment status.", ephemeral=True)
+            return None
+        state = payment_ticket(interaction.channel)
+        if not state:
+            await interaction.response.send_message("Use this in an open purchase ticket.", ephemeral=True)
+        return state
+
+    @discord.ui.button(label="Payment Received", style=discord.ButtonStyle.success, custom_id="payment:received")
+    async def received(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = await self.check_staff_ticket(interaction)
+        if not state:
+            return
+        async with payment_flow_lock:
+            if state.get("payment_status") in ("received", "processing"):
+                return await interaction.response.send_message("Payment was already confirmed.", ephemeral=True)
+            state.update(payment_status="received", payment_confirmed_by=interaction.user.id,
+                         payment_confirmed_at=int(time.time()))
+            save_tickets()
+            await interaction.response.edit_message(view=PaymentFlowView("received"))
+            await interaction.channel.send(
+                f"<@{state['owner']}> Payment received and confirmed. Our team will process your purchase shortly.",
+                allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=state['owner'])]))
+
+    @discord.ui.button(label="Processing Purchase", style=discord.ButtonStyle.primary, custom_id="payment:processing")
+    async def processing(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = await self.check_staff_ticket(interaction)
+        if not state:
+            return
+        async with payment_flow_lock:
+            if state.get("payment_status") != "received":
+                return await interaction.response.send_message("Confirm payment first, or processing was already started.", ephemeral=True)
+            state.update(payment_status="processing", processing_by=interaction.user.id,
+                         processing_at=int(time.time()))
+            save_tickets()
+            await interaction.response.edit_message(view=PaymentFlowView("processing"))
+            product = discord.utils.escape_markdown(str(state.get("product") or "your order"))[:200]
+            await interaction.channel.send(
+                f"<@{state['owner']}> We are now processing your purchase of **{product}**. We will update you here when it is ready.",
+                allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=state['owner'])]))
+
+
+def payment_view_for(channel):
+    state = payment_ticket(channel)
+    return PaymentFlowView(state.get("payment_status")) if state else None
+
+
+@bot.command()
+async def payment(ctx):
+    """Post staff payment controls in an open purchase ticket."""
+    if not isinstance(ctx.author, discord.Member) or not is_staff(ctx.author):
+        return await ctx.send("Only staff can use this command.")
+    view = payment_view_for(ctx.channel)
+    if not view:
+        return await ctx.send("Use this in an open purchase ticket.")
+    await ctx.send("Staff: verify the payment in your payment account before pressing Payment Received.", view=view)
+
+
 class UpiSelectView(discord.ui.View):
-    def __init__(self, author_id: int, amount: float):
+    def __init__(self, author_id: int, amount: float, channel=None):
         super().__init__(timeout=60)
         self.author_id = author_id
         self.amount = amount
+        self.channel = channel
         options = [discord.SelectOption(label=u, value=u, emoji="💳") for u in cfg["upi_ids"][:25]]
         select = discord.ui.Select(placeholder="Choose which UPI to use", options=options)
         select.callback = self.picked
@@ -1789,7 +2104,7 @@ class UpiSelectView(discord.ui.View):
         if interaction.user.id != self.author_id:
             return await interaction.response.send_message("Only the staff who ran !qr can choose.", ephemeral=True)
         embed, file = make_qr(interaction.data["values"][0], self.amount)
-        await interaction.response.edit_message(content=None, embed=embed, attachments=[file], view=None)
+        await interaction.response.edit_message(content=None, embed=embed, attachments=[file], view=payment_view_for(self.channel))
         self.stop()
 
 
@@ -1806,8 +2121,8 @@ async def qr(ctx, amount: str):
         return await ctx.send("❌ No UPI saved yet. An admin must run `!setqr <upi id>` first.")
     if len(cfg["upi_ids"]) == 1:
         embed, file = make_qr(cfg["upi_ids"][0], value)
-        return await ctx.send(embed=embed, file=file)
-    await ctx.send(f"Which UPI should be used for **₹{value:g}**?", view=UpiSelectView(ctx.author.id, value))
+        return await ctx.send(embed=embed, file=file, view=payment_view_for(ctx.channel))
+    await ctx.send(f"Which UPI should be used for **₹{value:g}**?", view=UpiSelectView(ctx.author.id, value, ctx.channel))
 
 
 @bot.command()
@@ -2036,6 +2351,36 @@ async def setdealchannel(ctx, channel: discord.TextChannel):
     await ctx.send(f"✅ Deal complete messages will be posted in {channel.mention}")
 
 
+@bot.command(name="sales")
+async def sales_report(ctx, period: str = "all"):
+    """!sales [today|week|month|all] - summarize completed sales."""
+    if not isinstance(ctx.author, discord.Member) or not is_staff(ctx.author):
+        return await ctx.send("❌ Staff only.")
+    period = period.lower()
+    now = datetime.datetime.now(TZ)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    starts = {
+        "today": today,
+        "week": today - datetime.timedelta(days=today.weekday()),
+        "month": today.replace(day=1),
+        "all": None,
+    }
+    if period not in starts:
+        return await ctx.send("Usage: `!sales [today|week|month|all]`")
+    start = starts[period]
+    rows = [s for s in sales if not start or int(s.get("ts", 0)) >= int(start.timestamp())]
+    totals = sum_by_currency(rows)
+    embed = discord.Embed(title=f"📊 {STORE_NAME} Sales • {period.title()}", color=PURPLE)
+    embed.add_field(name="Completed orders", value=str(len(rows)), inline=True)
+    embed.add_field(name="Revenue", value=money(totals), inline=True)
+    ratings = [int(s["rating"]) for s in rows if s.get("rating")]
+    embed.add_field(name="Average rating", value=f"{sum(ratings)/len(ratings):.1f}/5" if ratings else "—", inline=True)
+    if rows:
+        latest = rows[-1]
+        embed.add_field(name="Latest sale", value=f"{latest.get('product','—')} • {latest.get('paid','—')}\nCustomer: <@{latest.get('customer')}>\nStaff: <@{latest.get('staff')}>", inline=False)
+    await ctx.send(embed=embed)
+
+
 # ----------------------------------------------------------------------------
 # HELP + ERRORS
 # ----------------------------------------------------------------------------
@@ -2053,8 +2398,10 @@ async def help_cmd(ctx):
     embed.add_field(name="Payments & Moderation", value=(
         "`!setqr <upi id>` `!delqr <upi id>` `!qrlist`\n"
         "`!qr 140rs` → QR with the amount filled in\n"
+        "`!payment` → show payment controls in a purchase ticket\n"
         "`!bl <user id>` → ban a user"
     ), inline=False)
+    embed.add_field(name="Sales", value="`!sales` `!sales today` `!sales week` `!sales month` `!sales all`", inline=False)
     embed.add_field(name="Giveaways", value=(
         "`!gw <prize> <winners> <time>` e.g. `!gw Nitro 2 1d`\n"
         "`!gend <msg id>` `!greroll <msg id>`"
